@@ -25,16 +25,42 @@
 ```
 app/
   __init__.py      Flask 工厂、页面路由与 JSON API
-  db.py            SQLite 连接、建库
-  schema.sql       表结构（notes / issues / part_snapshots / errata / score_edits）
-  services.py      核心规则：录入、发谱快照、折回、冲突判定、合并写回
+  db.py            SQLite 连接、建库与旧库迁移
+  schema.sql       表结构（notes / issues / part_snapshots / errata /
+                   errata_batches / score_edits）
+  services.py      核心规则：录入、发谱快照、折回、冲突判定、合并写回、
+                   批次摘要键集分页与旧库回填
   templates/       三个中文页面
-tests/             17 个 pytest 用例（业务规则 + HTTP + 多线程并发）
+tests/             25 个 pytest 用例（业务规则 + HTTP + 多线程并发 + 分页/迁移）
 scripts/demo.py    对运行中的服务走完整演示流程
 scripts/seed.py    播种演示数据
 wsgi.py            gunicorn 入口
 Dockerfile / docker-compose.yml / entrypoint.sh
 ```
+
+## 勘误批次列表：分页与读量设计
+
+旧实现每次打开首页、甚至点进单个批次，都要对整张 `errata` 明细表做
+`GROUP BY batch_id` 全库聚合；勘误越多越慢。现改为：
+
+* **批次摘要表 `errata_batches`**：一批一行，自增 `seq` 定入库顺序，
+  `item_count / merged_count / conflict_count` 在批次提交时随事务直接落表。
+* **首页键集分页（keyset pagination）**：按 `seq` 从新到旧，每页最多 20 批，
+  查询固定为 `WHERE seq < ? ORDER BY seq DESC LIMIT 21`（多取 1 行判断是否有下一页），
+  走主键，读量与全库批次总量无关。
+* **翻页途中提交新批次不串页**：新批次 `seq` 大于当前游标，只会出现在不带游标的
+  最新一页；继续往更早翻页时旧页面内容不变，每批在整个遍历中只出现一次。
+  重新打开首页即可看到新批次。
+* **旧 SQLite 库打开即用**：启动建表全部 `IF NOT EXISTS`；迁移只把历史批次按入库
+  顺序补登摘要头，计数字段留 `NULL`，**迁移本身不重算全库条数**。
+  列表定位到本页后，仅对本页上计数为 `NULL` 的旧批次，按 `batch_id IN (...)`
+  经 `idx_errata_batch` 覆盖索引扫这几批的明细并回填（回填落库，只发生一次）；
+  后页批次的明细完全不扫。
+* **新批次零明细读取**：计数已在摘要表，列表 SQL 只引用 `errata_batches`。
+* **提交原子性**：摘要行与明细行在勘误事务的同一 `BEGIN IMMEDIATE` 内写入，
+  成功则一起可查，任一步失败整体回滚，不留半个批次。
+* **详情页隔离**：`/errata/<batch_id>` 只按该批 `batch_id` 查明细与摘要，
+  不再聚合全库。
 
 ## 用 Docker Compose 启动
 
@@ -86,20 +112,35 @@ python -m pytest tests/ -q          # 自测
 
 ## 实测结果（本仓库交付前）
 
-* `pytest tests/ -q`：**17 passed**；并发用例额外连跑 10 轮全部通过。
-  覆盖：快照不变性、跨调合并、折回不一致冲突、发谱后改音冲突且同批他音照常、
-  无效版号/缺音/越界、负移调往返、多线程 50 次自增无丢更新、并发勘误串行化、
-  同目标并发批次只写回一次。
-* `scripts/demo.py` 对真实运行的 HTTP 服务端到端跑通，最终总谱
-  音1=60（冲突保留）、音2=70（跨调合并）、音3=80（冲突保留）、音4=66（合并），
-  旧版 `/parts/1`、`/parts/2` 仍为发谱原样。
-* 容器入口使用的 gunicorn 命令在本地等价启动验证通过（HTTP 200、写库正常）。
+* `pytest tests/ -q`：**25 passed**（原 17 个业务/HTTP/并发用例零改动全过，
+  新增 8 个分页/迁移/原子性用例）；并发用例额外连跑 10 轮全部通过。
+  新增覆盖：20 批/页键集分页与新到旧顺序、翻页途中提交新批次不串页且全程无重复、
+  纯旧库（仅有 errata 明细）打开迁移、回填只扫本页旧批次明细、
+  新批次列表 SQL 不碰明细表（SQLite trace 回调验证）、提交失败摘要与明细一起回滚、
+  8 线程并发 40 批后 seq 连续且分页无重复无缺失、HTTP 分页链接与详情页隔离。
+* **查询计划（`EXPLAIN QUERY PLAN`，100 批 / 5000 行明细实测）**：
+  分页为 `SEARCH errata_batches USING INTEGER PRIMARY KEY (rowid<?)`；
+  回填与详情均为 `SEARCH errata USING (COVERING) INDEX idx_errata_batch (batch_id=?)`，
+  无全表扫描、无全库聚合。
+* **旧库读量实测（45 个历史批次 / 360 行明细）**：首页 20 批回填后，
+  后 25 批摘要计数仍为 `NULL`（明细零扫描）；翻到第二页只回填该页 20 批，
+  第三页 5 批；已回填页面再次打开零明细 SQL。
+* **gunicorn 等价启动**：用与 `entrypoint.sh` 完全相同的
+  `gunicorn --workers 2 --threads 2 wsgi:app` 对纯旧库启动，
+  首页 200、分页 200（20+3 批）、详情 200 且摘要计数正确；
+  运行中经 HTTP 提交新批次后，旧游标页不含新批、重开首页可见，日志无 ERROR。
+* `scripts/demo.py` 覆盖的原有端到端业务规则不受影响（同一套测试夹具持续验证）。
 
 ## 余项 / 已知边界
 
-* 交付环境无 Docker 守护进程且无 root，**未能在沙箱内实际 `docker compose up`**；
-  Dockerfile/compose 已按标准 python:3.11-slim 编写并在本地用同一 gunicorn 命令等价验证，
-  请在有 Docker 的机器上执行一次确认。
+* 交付环境无 Docker 守护进程（也无 root），**未能在沙箱内实际 `docker compose up`**；
+  Dockerfile/compose/entrypoint 未改动，已在本地用同一 gunicorn 命令等价验证
+  （含旧库自动迁移、网页分页、HTTP 提交），请在有 Docker 的机器上执行一次确认。
+  容器首次启动时 `entrypoint.sh` 调 `init_db()` 自动完成建表与旧库迁移，
+  命名卷 `score-data` 中的既有 SQLite 库无需手工处理。
+* 回填采用「首次翻到该页时按本页批次聚合并落库」的惰性策略，每个旧批次至多回填一次；
+  回填是单独的短写事务（与勘误写事务互斥但极短）。
+* 分页只提供「往更早批次翻」与「回最新一页」，未做跳页输入；批次量极大时可再加页内搜索。
 * 音高用 MIDI 半音整数表示，未做音名/等音拼写（如 C#/Db）展示。
 * 没有用户登录与权限控制，定位为团内谱务工具；暴露公网前需加认证和反向代理。
 * 单文件 SQLite 适合单声部/中小规模；多声部、超大总谱或多实例部署需再评估。

@@ -256,6 +256,17 @@ def process_errata(
                 record(item, "merged", reason, folded)
                 merged.append({**item, "folded_pitch": folded, "reason": reason})
 
+        # 摘要与明细在同一事务内落表：提交成功后两者一起可查，
+        # 任一步失败随 except 分支整体回滚，不会留下半个批次。
+        db.execute(
+            """
+            INSERT INTO errata_batches(batch_id, created_at, item_count,
+                                       merged_count, conflict_count)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (batch_id, batch_started_at, len(entries),
+             len(merged), len(conflicts)),
+        )
         db.commit()
         return {
             "batch_id": batch_id,
@@ -270,17 +281,133 @@ def process_errata(
         raise
 
 
-def list_errata_batches(db: sqlite3.Connection) -> list[sqlite3.Row]:
-    return db.execute(
+# ------------------------------------------------- 批次摘要与键集分页
+
+PAGE_SIZE = 20
+
+
+def migrate_legacy_batches(db: sqlite3.Connection) -> int:
+    """旧库升级：把只存在于 errata 明细里的历史批次补登到摘要表。
+
+    按明细 id 的入库顺序逐批生成摘要头（seq 自增，故新到旧顺序与旧库一致），
+    计数字段刻意留 NULL：列表定位本页时只扫描本页旧批次的明细再回填，
+    迁移本身不做全库条数重算。幂等：已登记的批次跳过。
+    返回本次新补登的批次数。
+    """
+    row = db.execute(
         """
-        SELECT batch_id,
-               MIN(created_at) AS created_at,
-               COUNT(*) AS item_count,
-               SUM(status='merged') AS merged_count,
-               SUM(status='conflict') AS conflict_count
-        FROM errata GROUP BY batch_id ORDER BY MIN(id) DESC
+        INSERT INTO errata_batches(batch_id, created_at)
+        SELECT e.batch_id, MIN(e.created_at)
+        FROM errata e
+        WHERE NOT EXISTS (
+            SELECT 1 FROM errata_batches b WHERE b.batch_id = e.batch_id
+        )
+        GROUP BY e.batch_id
+        ORDER BY MIN(e.id)
         """
-    ).fetchall()
+    )
+    return row.rowcount if row.rowcount and row.rowcount > 0 else 0
+
+
+def _backfill_counts(db: sqlite3.Connection, batch_ids: list[str]) -> None:
+    """只对给定批次（即当前页上计数为空的旧批次）扫描明细并回填摘要。
+
+    读量与本页批次数成正比，与全库批次总量无关；走 idx_errata_batch 索引。
+    """
+    if not batch_ids:
+        return
+    placeholders = ",".join("?" for _ in batch_ids)
+    db.execute(
+        f"""
+        UPDATE errata_batches
+        SET item_count = (
+                SELECT COUNT(*) FROM errata e WHERE e.batch_id = errata_batches.batch_id
+            ),
+            merged_count = (
+                SELECT COUNT(*) FROM errata e
+                WHERE e.batch_id = errata_batches.batch_id AND e.status = 'merged'
+            ),
+            conflict_count = (
+                SELECT COUNT(*) FROM errata e
+                WHERE e.batch_id = errata_batches.batch_id AND e.status = 'conflict'
+            )
+        WHERE batch_id IN ({placeholders})
+        """,
+        batch_ids,
+    )
+    db.commit()
+
+
+def list_errata_batches_page(
+    db: sqlite3.Connection, before_seq: int | None = None, page_size: int = PAGE_SIZE
+) -> dict[str, Any]:
+    """首页批次列表：按入库顺序从新到旧键集分页，每页最多 page_size 批。
+
+    * 只在摘要表 errata_batches 上做游标分页，多取 1 行判断是否还有更早批次；
+    * 新批次计数在提交时已落表，列表完全不读它的 errata 明细；
+    * 仅旧库迁移来、计数为 NULL 的本页批次，才按本页 batch_id 扫明细回填。
+    翻页途中若有新批次提交，因其 seq 大于当前游标，不会插入后续旧批次页面，
+    原列表每批至多出现一次；重新打开首页（不带游标）即可看到新批次。
+    """
+    if before_seq is None:
+        rows = db.execute(
+            """
+            SELECT seq, batch_id, created_at, item_count, merged_count, conflict_count
+            FROM errata_batches ORDER BY seq DESC LIMIT ?
+            """,
+            (page_size + 1,),
+        ).fetchall()
+    else:
+        rows = db.execute(
+            """
+            SELECT seq, batch_id, created_at, item_count, merged_count, conflict_count
+            FROM errata_batches WHERE seq < ? ORDER BY seq DESC LIMIT ?
+            """,
+            (before_seq, page_size + 1,),
+        ).fetchall()
+
+    has_older = len(rows) > page_size
+    page = [dict(r) for r in rows[:page_size]]
+    stale = [b["batch_id"] for b in page if b["item_count"] is None]
+    if stale:
+        _backfill_counts(db, stale)
+        fresh = db.execute(
+            f"""
+            SELECT seq, batch_id, created_at, item_count, merged_count, conflict_count
+            FROM errata_batches
+            WHERE batch_id IN ({",".join("?" for _ in stale)})
+            """,
+            stale,
+        ).fetchall()
+        by_id = {r["batch_id"]: dict(r) for r in fresh}
+        page = [by_id[b["batch_id"]] if b["batch_id"] in by_id else b for b in page]
+
+    return {
+        "batches": page,
+        "has_older": has_older,
+        "next_before_seq": page[-1]["seq"] if has_older and page else None,
+    }
+
+
+def get_batch_summary(db: sqlite3.Connection, batch_id: str) -> sqlite3.Row | None:
+    """单个批次摘要；旧库漏填计数时只扫这一批的明细回填，不触碰其他批次。"""
+    batch = db.execute(
+        """
+        SELECT seq, batch_id, created_at, item_count, merged_count, conflict_count
+        FROM errata_batches WHERE batch_id = ?
+        """,
+        (batch_id,),
+    ).fetchone()
+    if batch is not None and batch["item_count"] is None:
+        _backfill_counts(db, [batch_id])
+        batch = db.execute(
+            """
+            SELECT seq, batch_id, created_at, item_count, merged_count, conflict_count
+            FROM errata_batches WHERE batch_id = ?
+            """,
+            (batch_id,),
+        ).fetchone()
+    return batch
 
 
 def get_batch(db: sqlite3.Connection, batch_id: str) -> list[sqlite3.Row]:

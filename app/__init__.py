@@ -43,11 +43,16 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.route("/")
     def index():
         db = get_db()
+        # type=int：缺省或非法值都得到 None，即从最新一批开始翻
+        before_seq = request.args.get("before", type=int)
+        page = services.list_errata_batches_page(db, before_seq)
         return render_template(
             "index.html",
             notes=services.list_notes(db),
             issues=services.list_issues(db),
-            batches=services.list_errata_batches(db),
+            batches=page["batches"],
+            has_older=page["has_older"],
+            next_before_seq=page["next_before_seq"],
         )
 
     @app.route("/notes", methods=["POST"])
@@ -129,8 +134,8 @@ def create_app(test_config: dict | None = None) -> Flask:
         if not rows:
             flash(f"批次 {batch_id} 不存在", "err")
             return redirect(url_for("index"))
-        summary = services.list_errata_batches(db)
-        batch = next((b for b in summary if b["batch_id"] == batch_id), None)
+        # 只查这一批的摘要，不再为定位单批而聚合全库 errata
+        batch = services.get_batch_summary(db, batch_id)
         return render_template("batch.html", batch=batch, rows=rows)
 
     # ------------------------------------------------------- JSON API

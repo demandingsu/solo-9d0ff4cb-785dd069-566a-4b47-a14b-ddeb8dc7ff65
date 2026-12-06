@@ -28,12 +28,21 @@ def close_db(exc=None):
 
 
 def init_db(path: str = DB_PATH):
-    """建库（幂等）。容器启动入口与测试共用。"""
+    """建库/升级表结构（幂等）。容器启动入口与测试共用。
+
+    已有的 SQLite 旧库直接打开即可用：建表语句全部 IF NOT EXISTS；
+    若库里只有 errata 明细、还没有批次摘要表，则把历史批次按入库顺序
+    补登到 errata_batches（计数字段留空，由列表页只针对本页旧批次回填）。
+    """
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     conn = sqlite3.connect(path)
     try:
         with open(SCHEMA_PATH, encoding="utf-8") as f:
             conn.executescript(f.read())
+        conn.commit()
+        from . import services
+
+        services.migrate_legacy_batches(conn)
         conn.commit()
     finally:
         conn.close()

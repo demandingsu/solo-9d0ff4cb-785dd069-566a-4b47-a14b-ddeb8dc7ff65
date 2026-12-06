@@ -27,6 +27,19 @@ CREATE TABLE IF NOT EXISTS part_snapshots (
     FOREIGN KEY (version) REFERENCES issues(version)
 );
 
+-- 勘误批次摘要：一批一行，总条数/合并数/冲突数在提交时直接落表，
+-- 列表与分页只读这张小表，无需扫描 errata 明细。
+-- seq 为自增入库序号，既是稳定的分页游标，也定义“从新到旧”的顺序。
+-- 旧库迁移来的批次计数字段先为 NULL，首次在列表中出现时只按本页批次回填。
+CREATE TABLE IF NOT EXISTS errata_batches (
+    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id        TEXT NOT NULL UNIQUE,
+    created_at      TEXT NOT NULL,
+    item_count      INTEGER,
+    merged_count    INTEGER,
+    conflict_count  INTEGER
+);
+
 -- 勘误批次处理结果（含被驳回的冲突条目，全程留痕）
 CREATE TABLE IF NOT EXISTS errata (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
