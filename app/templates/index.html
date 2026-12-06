@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block content %}
+
+<section>
+  <h2>① 总谱实音（按固定音符编号录入/修改）</h2>
+  <form method="post" action="{{ url_for('add_notes') }}">
+    <table>
+      <tr><th>音符编号</th><th>实音（MIDI 半音 0-127）</th><th></th></tr>
+      <tr>
+        <td><input name="note_no" type="number" min="1" required style="width:120px"></td>
+        <td><input name="real_pitch" type="number" min="0" max="127" required style="width:160px"></td>
+        <td><button type="submit">保存单个</button></td>
+      </tr>
+    </table>
+    <p class="muted">批量录入，每行一个：<code>音符编号, 实音</code>（# 开头为注释）</p>
+    <textarea name="bulk_notes" rows="5" placeholder="1, 60&#10;2, 62&#10;3, 64"></textarea>
+    <p><button type="submit">批量保存</button></p>
+  </form>
+  <table>
+    <tr><th>音符编号</th><th>实音</th><th>最近修改时间</th></tr>
+    {% for n in notes %}
+    <tr><td>{{ n.note_no }}</td><td>{{ n.real_pitch }}</td><td class="muted">{{ n.updated_at }}</td></tr>
+    {% else %}
+    <tr><td colspan="3" class="muted">总谱为空，请先录入音符。</td></tr>
+    {% endfor %}
+  </table>
+</section>
+
+<section>
+  <h2>② 发分谱（填记谱音比实音高/低几个半音，取此刻整份总谱快照）</h2>
+  <form method="post" action="{{ url_for('create_issue') }}">
+    <p>
+      分谱名称 <input name="label" placeholder="如：降B调单簧管" required>
+      半音差 <input name="shift" type="number" min="0" value="2" style="width:90px" required>
+      <select name="direction">
+        <option value="higher">记谱音比实音高（降B类，shift 取正）</option>
+        <option value="lower">记谱音比实音低（F 类圆号，shift 取负）</option>
+      </select>
+      <button type="submit">发谱</button>
+    </p>
+    <p class="muted">记谱音 = 实音 + shift。例如降B单簧管 shift=+2，F 圆号 shift=-5（低五度）。</p>
+  </form>
+  <table>
+    <tr><th>版号</th><th>名称</th><th>半音差 shift</th><th>发谱时间</th><th>查看</th></tr>
+    {% for i in issues %}
+    <tr>
+      <td>{{ i.version }}</td><td>{{ i.label }}</td><td>{{ i.shift }}</td>
+      <td class="muted">{{ i.issued_at }}</td>
+      <td><a href="{{ url_for('view_part', version=i.version) }}">按号查看原样 →</a></td>
+    </tr>
+    {% else %}
+    <tr><td colspan="5" class="muted">尚未发出任何分谱。</td></tr>
+    {% endfor %}
+  </table>
+</section>
+
+<section id="errata">
+  <h2>③ 批量勘误（每行：版号, 音符编号, 改后的记谱音）</h2>
+  <form method="post" action="{{ url_for('submit_errata') }}">
+    <textarea name="errata_text" rows="6"
+      placeholder="1, 1, 63&#10;2, 1, 56&#10;# 同一音在不同调分谱上的改法，折回实音须一致"></textarea>
+    <p class="muted">系统按各分谱自己的半音差折回实音（实音 = 记谱音 − shift）；
+       同音译回一致且发谱后总谱未动过该音才合并写回一次，否则列为冲突并保留现值。</p>
+    <p><button type="submit">提交本批勘误</button></p>
+  </form>
+  <table>
+    <tr><th>批次</th><th>时间</th><th>条目</th><th>合并</th><th>冲突</th><th>详情</th></tr>
+    {% for b in batches %}
+    <tr>
+      <td><code>{{ b.batch_id }}</code></td><td class="muted">{{ b.created_at }}</td>
+      <td>{{ b.item_count }}</td><td>{{ b.merged_count }}</td><td>{{ b.conflict_count }}</td>
+      <td><a href="{{ url_for('view_batch', batch_id=b.batch_id) }}">查看 →</a></td>
+    </tr>
+    {% else %}
+    <tr><td colspan="6" class="muted">尚无勘误批次。</td></tr>
+    {% endfor %}
+  </table>
+</section>
+{% endblock %}

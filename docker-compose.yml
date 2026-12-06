@@ -1,0 +1,23 @@
+services:
+  score-desk:
+    build: .
+    image: score-errata-desk:latest
+    container_name: score-errata-desk
+    ports:
+      - "8000:8000"
+    environment:
+      SCORE_DB: /data/score.db
+      SECRET_KEY: change-me-in-production
+      GUNICORN_WORKERS: "4"
+      GUNICORN_THREADS: "2"
+    volumes:
+      - score-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  score-data:

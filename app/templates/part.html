@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block content %}
+<section>
+  <h2>分谱第 {{ issue.version }} 版 · {{ issue.label }}
+    <span class="muted">（shift={{ issue.shift }}，发谱于 {{ issue.issued_at }}）</span>
+  </h2>
+  <p class="muted">发谱时刻的整份快照：记谱音 = 实音 + {{ issue.shift }}，旧版不随后续改音变化。</p>
+  <table>
+    <tr><th>音符编号</th><th>记谱音（谱面）</th><th>发谱时实音</th><th>半音差</th></tr>
+    {% for r in rows %}
+    <tr>
+      <td>{{ r.note_no }}</td>
+      <td><strong>{{ r.notated_pitch }}</strong></td>
+      <td>{{ r.real_pitch }}</td>
+      <td>{{ r.shift }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  <p style="margin-top:16px"><a href="{{ url_for('index') }}">← 回总谱页</a></p>
+</section>
+{% endblock %}

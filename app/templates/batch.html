@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block content %}
+<section>
+  <h2>勘误批次 <code>{{ batch.batch_id if batch else rows[0].batch_id }}</code></h2>
+  {% if batch %}
+  <p class="muted">提交于 {{ batch.created_at }} ｜ 共 {{ batch.item_count }} 条：
+     合并 {{ batch.merged_count }} 条，冲突 {{ batch.conflict_count }} 条。</p>
+  {% endif %}
+  <table>
+    <tr><th>版号</th><th>音符编号</th><th>改后记谱音</th><th>折回实音</th>
+        <th>结果</th><th>说明</th></tr>
+    {% for r in rows %}
+    <tr>
+      <td>{{ r.version }}</td>
+      <td>{{ r.note_no }}</td>
+      <td>{{ r.new_notated_pitch }}</td>
+      <td>{{ r.folded_pitch if r.folded_pitch is not none else '—' }}</td>
+      <td><span class="tag {{ r.status }}">
+        {{ '合并' if r.status == 'merged' else '冲突·保留现值' }}</span></td>
+      <td>{{ r.reason }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  <p style="margin-top:16px"><a href="{{ url_for('index') }}">← 回总谱页</a></p>
+</section>
+{% endblock %}
